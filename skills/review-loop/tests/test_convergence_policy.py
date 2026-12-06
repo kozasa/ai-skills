@@ -35,6 +35,34 @@ class ConvergencePolicyTests(unittest.TestCase):
         self.assertIn("git diff <基準ブランチ>...HEAD", self.text)
         self.assertIn("その差分ファイルを対象として渡す", self.text)
 
+    def test_r1_adds_claude_second_reviewer_on_same_packet(self):
+        """R1 は束を 1 つ書き出し、同じ束を Codex と Claude のサブエージェントに渡す。"""
+        self.assertIn("R1 の 2 体目", self.text)
+        self.assertIn("--write-packet", self.text)
+        self.assertIn("--packet", self.text)
+        self.assertIn("--check-result", self.text)
+        self.assertIn("subagent_type は `general-purpose`", self.text)
+        self.assertIn("Codex の結果は見せない", self.text)
+        self.assertIn("「両方 / Codex だけ / Claude だけ」", self.text)
+        self.assertIn("片方だけの指摘は、親がコードを読んで確かめてから分類する", self.text)
+
+    def test_r1_handles_one_reviewer_failing(self):
+        """R1 は片方が失敗しても残りの 1 体で続け、両方失敗のときだけ打ち切る。"""
+        self.assertIn("Claude の指摘だけで R1 を続ける", self.text)
+        self.assertIn("Codex 1 体で続ける", self.text)
+        self.assertIn("両方とも失敗したときだけ", self.text)
+        self.assertIn("R1 で Codex が失敗したときは", self.text)
+
+    def test_r1_records_sources_to_jsonl_for_trial(self):
+        """R1 ごとに JSONL へ 1 行足し、r1_tally.py で試しの期間を数える。"""
+        self.assertIn("~/.review-loop/r1-sources.jsonl", self.text)
+        self.assertIn("R1 の 2 体の突き合わせ", self.text)
+        self.assertIn("r1_tally.py", self.text)
+        self.assertIn("2026-12-20", self.text)
+        self.assertIn("Claude だけが見つけたブロッカーが 0 件", self.text)
+        for key in ('"source"', '"class"', '"codex"', '"claude"', '"findings"'):
+            self.assertIn(key, self.text)
+
     def test_findings_have_three_actionable_levels(self):
         """指摘分類ごとの処置が明記されている。"""
         self.assertIn("ブロッカー", self.text)
