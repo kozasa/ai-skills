@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import time
 
 
 # Codex turn/start は現在1,048,576文字が上限なので、固定packetを
@@ -25,7 +27,15 @@ BINARY_PROBE_BYTES = 8192
 # 知らないうちに変わるため、ここで固定する。
 DEFAULT_MODEL = "gpt-6.2-sol"
 DEFAULT_EFFORT = "high"
+# R2 以降の打ち切り秒数の既定。
 DEFAULT_TIMEOUT_SECONDS = 600
+# R1 は変更全体を見るので、束の字数に応じて打ち切りを延ばす (千字ごとに 6 秒・上限 1800 秒)。
+R1_TIMEOUT_BASE_SECONDS = 600
+R1_TIMEOUT_SECONDS_PER_1000_CHARS = 6
+R1_TIMEOUT_MAX_SECONDS = 1800
+# Codex を走らせるたびに 1 行足す記録の既定の書き先と、書き先を変える環境変数。
+DEFAULT_TIMING_LOG = Path("~/.review-loop/codex-timing.jsonl")
+TIMING_LOG_ENV = "REVIEW_LOOP_TIMING_LOG"
 # -c に TOML の文字列として渡すので、引用符や改行で壊れない文字だけを許す。
 CONFIG_VALUE_PATTERN = re.compile(r"[A-Za-z0-9._-]+")
 
@@ -317,6 +327,81 @@ def codex_failure_message(returncode: int, trace: str) -> str:
     return message
 
 
+def resolve_timeout(explicit: int | None, round_number: int,
+                    packet_chars: int) -> tuple[int, str]:
+    """Codex の打ち切り秒数と、その決め方を返す。
+
+    入力: 明示された --timeout (無ければ None)・ラウンド番号・束の字数。
+    出力: (秒数, 決め方)。決め方は "explicit" / "auto" / "default"。
+    分岐: 明示があればラウンドに関係なくその値。R1 は 600 秒＋千字ごとに 6 秒で上限 1800 秒。
+    R2 以降は 600 秒。
+    """
+    if explicit is not None:
+        return explicit, "explicit"
+    if round_number == 1:
+        seconds = (R1_TIMEOUT_BASE_SECONDS
+                   + packet_chars * R1_TIMEOUT_SECONDS_PER_1000_CHARS // 1000)
+        return min(R1_TIMEOUT_MAX_SECONDS, seconds), "auto"
+    return DEFAULT_TIMEOUT_SECONDS, "default"
+
+
+def positive_int(value: str) -> int:
+    """argparse の type。正の整数だけを受け付け、それ以外は使い方の誤りとして断る。"""
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid positive integer: {value!r}") from None
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive integer: {value!r}")
+    return number
+
+
+def repository_name(repo: Path) -> str:
+    """記録に書くリポジトリ名を返す。
+
+    入力: 対象リポジトリのパス。
+    出力: `git rev-parse --git-common-dir` の親のフォルダ名 (worktree でも元のリポジトリ名)。
+    分岐: git が失敗したら repo のフォルダ名を返す。
+    """
+    try:
+        common = run_git(repo, "rev-parse", "--git-common-dir", max_bytes=4096).strip()
+    except (OSError, RuntimeError, ValueError):
+        return repo.name
+    if not common:
+        return repo.name
+    common_path = Path(common)
+    if not common_path.is_absolute():
+        common_path = repo / common_path
+    return common_path.resolve().parent.name or repo.name
+
+
+def timing_log_path() -> Path:
+    """記録の書き先を返す。環境変数 REVIEW_LOOP_TIMING_LOG があればそれを使う。"""
+    override = os.environ.get(TIMING_LOG_ENV)
+    return absolute_path(Path(override) if override else DEFAULT_TIMING_LOG)
+
+
+def append_timing_record(record: dict) -> None:
+    """Codex を走らせた 1 回分を JSONL に 1 行足す (ベストエフォート)。
+
+    入力: 記録する 1 行分の辞書 (パス・差分の中身・エラー文は入れない)。
+    出力: なし。フォルダが無ければ作り、新しいファイルは権限 0600 で作る。
+    分岐: 書き先が symlink なら書かない。書けないときは標準エラーに警告を 1 行出すだけで、
+    例外は外に出さない (レビューの終了コードと結果を変えないため)。
+    """
+    try:
+        path = timing_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_symlink():
+            raise ValueError("timing log path must not be a symlink")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(path, flags, 0o600)
+        with os.fdopen(descriptor, "a", encoding="utf-8") as file:
+            file.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except (OSError, ValueError) as error:
+        print(f"warning: codex timing log not written: {error}", file=sys.stderr)
+
+
 def parse_args() -> argparse.Namespace:
     """コマンドライン引数を読み、使い方の誤りは argparse の形 (終了コード 2) で断る。
 
@@ -346,7 +431,9 @@ def parse_args() -> argparse.Namespace:
                         help=f"Codex model for the review (default: {DEFAULT_MODEL})")
     parser.add_argument("--effort", default=DEFAULT_EFFORT,
                         help=f"Codex model_reasoning_effort (default: {DEFAULT_EFFORT})")
-    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS)
+    parser.add_argument("--timeout", type=positive_int, default=None,
+                        help="Codex timeout in seconds (default: R1 600 + 6 per 1000 packet chars, "
+                             "max 1800; R2+ 600)")
     args = parser.parse_args()
     if args.check_result is None:
         required = ["--repo", "--base", "--round"]
@@ -357,6 +444,84 @@ def parse_args() -> argparse.Namespace:
         if missing:
             parser.error(f"the following arguments are required: {', '.join(missing)}")
     return args
+
+
+def run_codex(args: argparse.Namespace, repo: Path, packet: str, output: Path,
+              model_option: str, effort_option: str) -> None:
+    """束を Codex に 1 回だけ渡してレビューさせ、所要秒数を記録する。
+
+    入力: 引数・対象リポジトリ・束・結果の書き先・-c に渡すモデルと深さ。
+    出力: なし。失敗は例外 (呼び出し元が「codex review failed」として 1 を返す)。
+    分岐: 打ち切り秒数は resolve_timeout で決め、起動直前に標準エラーへ 1 行出す。
+    結果は 0 で終わり検査も通れば ok、時間切れなら timeout、それ以外は failed として記録する。
+    時間切れは打ち切り秒数を書いた RuntimeError にして返す。
+    """
+    timeout_seconds, timeout_source = resolve_timeout(args.timeout, args.round, len(packet))
+    print(f"codex review timeout: {timeout_seconds}s ({timeout_source}, round {args.round}, "
+          f"packet {len(packet)} chars)", file=sys.stderr)
+    outcome = "failed"
+    started = time.monotonic()
+    try:
+        try:
+            with tempfile.TemporaryDirectory(prefix="review-loop-") as isolated:
+                isolated_path = Path(isolated)
+                schema_path = isolated_path / "review-schema.json"
+                schema_path.write_text(json.dumps(result_schema()))
+                command = [
+                    args.codex_bin,
+                    "exec",
+                    "--ephemeral",
+                    "--ignore-user-config",
+                    "-c",
+                    model_option,
+                    "-c",
+                    effort_option,
+                    "--ignore-rules",
+                    "--skip-git-repo-check",
+                    "--sandbox",
+                    "read-only",
+                    "--color",
+                    "never",
+                    "--output-schema",
+                    str(schema_path),
+                    "-C",
+                    str(isolated_path),
+                    "-o",
+                    str(output),
+                    "-",
+                ]
+                with tempfile.TemporaryFile(mode="w+") as trace:
+                    result = subprocess.run(
+                        command,
+                        input=packet,
+                        stdout=trace,
+                        stderr=trace,
+                        text=True,
+                        timeout=timeout_seconds,
+                    )
+                    trace.seek(0)
+                    trace_text = trace.read()
+                if result.returncode != 0:
+                    raise RuntimeError(codex_failure_message(result.returncode, trace_text))
+            validate_result(output)
+            outcome = "ok"
+        except subprocess.TimeoutExpired:
+            # 決めた打ち切り秒数が読めるエラー文にする (終了コード 1 は今までどおり)。
+            outcome = "timeout"
+            raise RuntimeError(f"codex exec timed out after {timeout_seconds}s") from None
+    finally:
+        append_timing_record({
+            "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "repo": repository_name(repo),
+            "round": args.round,
+            "packet_chars": len(packet),
+            "timeout_seconds": timeout_seconds,
+            "timeout_source": timeout_source,
+            "elapsed_seconds": round(time.monotonic() - started, 1),
+            "outcome": outcome,
+            "model": args.model,
+            "effort": args.effort,
+        })
 
 
 def main() -> int:
@@ -399,47 +564,7 @@ def main() -> int:
             raise ValueError("output path must not be a symlink")
         if output.exists():
             output.unlink()
-        with tempfile.TemporaryDirectory(prefix="review-loop-") as isolated:
-            isolated_path = Path(isolated)
-            schema_path = isolated_path / "review-schema.json"
-            schema_path.write_text(json.dumps(result_schema()))
-            command = [
-                args.codex_bin,
-                "exec",
-                "--ephemeral",
-                "--ignore-user-config",
-                "-c",
-                model_option,
-                "-c",
-                effort_option,
-                "--ignore-rules",
-                "--skip-git-repo-check",
-                "--sandbox",
-                "read-only",
-                "--color",
-                "never",
-                "--output-schema",
-                str(schema_path),
-                "-C",
-                str(isolated_path),
-                "-o",
-                str(output),
-                "-",
-            ]
-            with tempfile.TemporaryFile(mode="w+") as trace:
-                result = subprocess.run(
-                    command,
-                    input=packet,
-                    stdout=trace,
-                    stderr=trace,
-                    text=True,
-                    timeout=args.timeout,
-                )
-                trace.seek(0)
-                trace_text = trace.read()
-            if result.returncode != 0:
-                raise RuntimeError(codex_failure_message(result.returncode, trace_text))
-        validate_result(output)
+        run_codex(args, repo, packet, output, model_option, effort_option)
     except (json.JSONDecodeError, OSError, subprocess.SubprocessError, ValueError, RuntimeError) as error:
         print(f"codex review failed: {error}", file=sys.stderr)
         return 1

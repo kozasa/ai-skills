@@ -17,6 +17,11 @@ class CodexReviewRunnerTest(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
         self.root = Path(self.tempdir.name)
+        # 本物の ~/.review-loop/codex-timing.jsonl に書かないよう、記録の書き先を一時フォルダに向ける。
+        self.timing_log = self.root / "timing" / "codex-timing.jsonl"
+        env_patch = mock.patch.dict(os.environ, {"REVIEW_LOOP_TIMING_LOG": str(self.timing_log)})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self.repo = self.root / "repo"
         self.repo.mkdir()
         self._run("git", "init", "-b", "main", cwd=self.repo)
@@ -748,18 +753,259 @@ output.write_text(json.dumps({'blockers': [], 'follow_ups': [], 'suggestions': [
                 self.assertIn("invalid", result.stderr)
                 self.assertFalse((capture / "args.json").exists())
 
-    def test_default_timeout_is_600_seconds(self):
-        """--timeout を省くと Codex を 600 秒まで待つ。"""
-        spec = importlib.util.spec_from_file_location("codex_review_under_test", RUNNER)
+    @staticmethod
+    def _load_module(name="codex_review_under_test"):
+        """ランナーをモジュールとして読み込む (純粋な関数を直接試すため)。"""
+        spec = importlib.util.spec_from_file_location(name, RUNNER)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+        return module
+
+    def test_timeout_default_is_resolved_later(self):
+        """--timeout を省くと None になり、ラウンドと束の字数で後から決める。"""
+        module = self._load_module()
         argv = ["codex_review.py", "--repo", ".", "--base", "main",
                 "--round", "1", "--output", "out.json"]
 
         with mock.patch.object(sys, "argv", argv):
             args = module.parse_args()
 
-        self.assertEqual(args.timeout, 600)
+        self.assertIsNone(args.timeout)
+
+    def test_timeout_rejects_non_positive_values(self):
+        """--timeout に 0 以下・整数でない値を渡すと使い方の誤り (終了コード 2) で断る。"""
+        for value in ("0", "-5", "abc"):
+            with self.subTest(value=value):
+                result = self._runner_cli(
+                    "--repo", str(self.repo), "--base", "main", "--round", "1",
+                    "--output", str(self.root / "neg.json"), "--timeout", value)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--timeout", result.stderr)
+
+    def test_resolve_timeout_boundaries(self):
+        """R1 は 600 秒＋千字ごとに 6 秒で上限 1800 秒、R2 以降は 600 秒、明示が優先。"""
+        module = self._load_module()
+        cases = (
+            ((None, 1, 0), (600, "auto")),
+            ((None, 1, 10_000), (660, "auto")),
+            ((None, 1, 100_000), (1200, "auto")),
+            ((None, 1, 199_999), (1799, "auto")),
+            ((None, 1, 200_000), (1800, "auto")),
+            ((None, 1, 1_000_000), (1800, "auto")),
+            ((None, 2, 100_000), (600, "default")),
+            ((None, 5, 0), (600, "default")),
+            ((900, 1, 100_000), (900, "explicit")),
+            ((30, 2, 0), (30, "explicit")),
+        )
+        for arguments, expected in cases:
+            with self.subTest(arguments=arguments):
+                self.assertEqual(module.resolve_timeout(*arguments), expected)
+
+    def _fake_codex_behavior(self, name, body):
+        """stdin を読んでから body を実行する偽の codex を作る。"""
+        path = self.root / name
+        path.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys, time\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "sys.stdin.read()\n"
+            + body
+        )
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return path
+
+    def _timing_records(self):
+        """記録のファイルを読み、行ごとの辞書のリストを返す。"""
+        if not self.timing_log.exists():
+            return []
+        return [json.loads(line) for line in self.timing_log.read_text().splitlines()]
+
+    def _write_packet_of(self, chars):
+        """ちょうど chars 字の束のファイルを作って返す。"""
+        head = "[review-loop-child]\n"
+        packet = self.root / f"packet-{chars}.txt"
+        packet.write_text(head + "x" * (chars - len(head)))
+        return packet
+
+    def test_r1_timeout_passed_to_subprocess_follows_packet_size(self):
+        """R1 で --timeout を省くと、束の字数から決めた秒数が subprocess.run に渡る。"""
+        module = self._load_module("codex_review_subprocess")
+        cases = ((100_000, 1, 1200), (250_000, 1, 1800), (100_000, 2, 600))
+        for chars, round_number, expected in cases:
+            with self.subTest(chars=chars, round=round_number):
+                packet = self._write_packet_of(chars)
+                output = self.root / f"sub-{chars}-{round_number}.json"
+                seen = {}
+
+                def fake_run(command, **kwargs):
+                    seen["timeout"] = kwargs["timeout"]
+                    target = Path(command[command.index("-o") + 1])
+                    target.write_text(json.dumps(
+                        {"blockers": [], "follow_ups": [], "suggestions": []}))
+                    return subprocess.CompletedProcess(command, 0)
+
+                argv = ["codex_review.py", "--repo", str(self.repo), "--base", "main",
+                        "--round", str(round_number), "--output", str(output),
+                        "--packet", str(packet)]
+                with mock.patch.object(sys, "argv", argv), \
+                        mock.patch.object(module.subprocess, "run", side_effect=fake_run), \
+                        mock.patch("sys.stderr"):
+                    self.assertEqual(module.main(), 0)
+
+                self.assertEqual(seen["timeout"], expected)
+
+    def test_r1_built_packet_uses_auto_timeout_and_logs_it(self):
+        """束をその場で作る R1 も字数で延ばし、起動直前に標準エラーへ 1 行出す。"""
+        capture = self.root / "capture-auto"
+        capture.mkdir()
+        (self.repo / "big.txt").write_text("y" * 50_000)
+
+        result = self._runner_cli(
+            "--repo", str(self.repo), "--base", "main", "--round", "1",
+            "--output", str(self.root / "auto.json"),
+            codex_bin=self._fake_codex(), capture=capture)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        chars = len((capture / "stdin.txt").read_text())
+        expected = min(1800, 600 + chars * 6 // 1000)
+        self.assertGreaterEqual(expected, 900)
+        self.assertIn(f"codex review timeout: {expected}s (auto, round 1, packet {chars} chars)",
+                      result.stderr)
+        records = self._timing_records()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["timeout_seconds"], expected)
+        self.assertEqual(records[0]["packet_chars"], chars)
+
+    def test_packet_r1_uses_auto_timeout(self):
+        """--packet で渡した R1 も、渡した束の字数で打ち切りを延ばす。"""
+        packet = self._write_packet_of(100_000)
+        capture = self.root / "capture-packet-auto"
+        capture.mkdir()
+
+        result = self._runner_cli(
+            "--repo", str(self.repo), "--base", "main", "--round", "1",
+            "--output", str(self.root / "packet-auto.json"), "--packet", str(packet),
+            codex_bin=self._fake_codex(), capture=capture)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("codex review timeout: 1200s (auto, round 1, packet 100000 chars)",
+                      result.stderr)
+        self.assertEqual(self._timing_records()[0]["timeout_seconds"], 1200)
+
+    def test_records_one_line_per_codex_run_with_outcome(self):
+        """Codex を走らせるたびに 1 行足し、ok / timeout / failed を分ける。"""
+        ok = self._fake_codex_behavior("fake-ok", (
+            "Path(args[args.index('-o') + 1]).write_text("
+            "json.dumps({'blockers': [], 'follow_ups': [], 'suggestions': []}))\n"))
+        slow = self._fake_codex_behavior("fake-slow", "time.sleep(10)\n")
+        broken = self._fake_codex_behavior("fake-broken", "sys.exit(3)\n")
+        bad_json = self._fake_codex_behavior("fake-bad-json", (
+            "Path(args[args.index('-o') + 1]).write_text('{\"notes\": []}')\n"))
+        cases = (
+            (ok, ("--timeout", "10"), 0, "ok", "explicit", 10),
+            (slow, ("--timeout", "1"), 1, "timeout", "explicit", 1),
+            (broken, (), 1, "failed", "auto", None),
+            (bad_json, ("--round", "2"), 1, "failed", "default", 600),
+        )
+        for index, (codex, extra, code, outcome, source, seconds) in enumerate(cases):
+            with self.subTest(outcome=outcome, source=source):
+                arguments = ["--repo", str(self.repo), "--base", "main"]
+                if "--round" not in extra:
+                    arguments += ["--round", "1"]
+                result = self._runner_cli(
+                    *arguments, "--output", str(self.root / f"rec-{index}.json"), *extra,
+                    codex_bin=codex)
+
+                self.assertEqual(result.returncode, code, result.stderr)
+                records = self._timing_records()
+                self.assertEqual(len(records), index + 1)
+                record = records[-1]
+                self.assertEqual(set(record), {
+                    "ts", "repo", "round", "packet_chars", "timeout_seconds",
+                    "timeout_source", "elapsed_seconds", "outcome", "model", "effort"})
+                self.assertEqual(record["outcome"], outcome)
+                self.assertEqual(record["timeout_source"], source)
+                if seconds is not None:
+                    self.assertEqual(record["timeout_seconds"], seconds)
+                self.assertEqual(record["repo"], "repo")
+                self.assertEqual(record["model"], "gpt-6.2-sol")
+                self.assertEqual(record["effort"], "high")
+                self.assertIsInstance(record["elapsed_seconds"], float)
+                self.assertRegex(record["ts"], r"[+-]\d{2}:\d{2}$")
+                if outcome == "timeout":
+                    self.assertIn("timed out after 1s", result.stderr)
+        self.assertEqual(stat.S_IMODE(self.timing_log.stat().st_mode), 0o600)
+        self.assertNotIn(str(self.repo), self.timing_log.read_text())
+
+    def test_repo_name_uses_main_repository_for_worktree(self):
+        """worktree から走らせても、記録の repo は元のリポジトリ名になる。"""
+        self._run("git", "commit", "-am", "change", cwd=self.repo)
+        worktree = self.root / "wt-other-name"
+        self._run("git", "worktree", "add", "-b", "feature", str(worktree), cwd=self.repo)
+        (worktree / "sample.txt").write_text("in worktree\n")
+
+        result = self._runner_cli(
+            "--repo", str(worktree), "--base", "main", "--round", "1",
+            "--output", str(self.root / "wt.json"), "--timeout", "10",
+            codex_bin=self._fake_codex(), capture=self._capture_dir("wt"))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._timing_records()[0]["repo"], "repo")
+
+    def _capture_dir(self, name):
+        """偽の codex の記録先フォルダを作って返す。"""
+        path = self.root / f"capture-{name}"
+        path.mkdir()
+        return path
+
+    def test_unwritable_timing_log_does_not_change_exit_code(self):
+        """記録が書けなくても (フォルダが作れない)、終了コードと結果は変わらず警告だけ出す。"""
+        blocker = self.root / "not-a-dir"
+        blocker.write_text("file\n")
+        output = self.root / "unwritable.json"
+        env_patch = mock.patch.dict(
+            os.environ, {"REVIEW_LOOP_TIMING_LOG": str(blocker / "codex-timing.jsonl")})
+        with env_patch:
+            result = self._runner_cli(
+                "--repo", str(self.repo), "--base", "main", "--round", "1",
+                "--output", str(output), "--timeout", "10",
+                codex_bin=self._fake_codex(), capture=self._capture_dir("unwritable"))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("warning: codex timing log not written", result.stderr)
+        self.assertEqual(json.loads(output.read_text()),
+                         {"blockers": [], "follow_ups": [], "suggestions": []})
+
+    def test_timing_log_symlink_is_not_written(self):
+        """記録の書き先が symlink なら書かず、リンク先を変えない。終了コードも変えない。"""
+        target = self.root / "victim-log.txt"
+        target.write_text("keep\n")
+        self.timing_log.parent.mkdir(parents=True)
+        self.timing_log.symlink_to(target)
+
+        result = self._runner_cli(
+            "--repo", str(self.repo), "--base", "main", "--round", "1",
+            "--output", str(self.root / "symlog.json"), "--timeout", "10",
+            codex_bin=self._fake_codex(), capture=self._capture_dir("symlog"))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("symlink", result.stderr)
+        self.assertEqual(target.read_text(), "keep\n")
+
+    def test_write_packet_and_check_result_do_not_record(self):
+        """Codex を走らせない --write-packet と --check-result は、時間の行も記録も出さない。"""
+        written = self._runner_cli(
+            "--repo", str(self.repo), "--base", "main", "--round", "1",
+            "--write-packet", str(self.root / "norecord-packet.txt"))
+        result_file = self.root / "norecord-result.json"
+        result_file.write_text(json.dumps({"blockers": [], "follow_ups": [], "suggestions": []}))
+        checked = self._runner_cli("--check-result", str(result_file))
+
+        for result in (written, checked):
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("codex review timeout", result.stderr)
+        self.assertFalse(self.timing_log.exists())
 
     def test_suggests_upgrading_cli_when_model_is_not_supported(self):
         """Codex が not supported で失敗したら、CLI を上げる案内をエラー文に出す。"""
