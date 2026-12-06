@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import secrets
@@ -245,6 +246,49 @@ def validate_result(output: Path) -> None:
         raise ValueError("review result fields must be arrays")
 
 
+def absolute_path(value: Path) -> Path:
+    """親ディレクトリだけを解決した絶対パスを返す (末尾が symlink でも辿らない)。"""
+    requested = value.expanduser()
+    if not requested.is_absolute():
+        requested = Path.cwd() / requested
+    return requested.parent.resolve() / requested.name
+
+
+def write_packet_file(path: Path, packet: str) -> None:
+    """束を権限 0600 でファイルに書く。
+
+    入力: 書き先 (絶対パス) と束の文字列。
+    出力: なし。書き先を作るか置き換える。
+    分岐: 書き先が symlink なら ValueError で断り、リンク先に触れない。
+    既にあるファイルも中身を置き換え、権限を 0600 に締める。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise ValueError("packet path must not be a symlink")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+        os.fchmod(file.fileno(), 0o600)
+        file.write(packet)
+
+
+def read_packet_file(path: Path) -> str:
+    """--write-packet で作った束を読み、Codex に渡せる形かを確かめる。
+
+    入力: 束のファイルのパス。
+    出力: 束の文字列 (中身は変えない)。
+    分岐: 空・MAX_PACKET_CHARS 超え・`[review-loop-child]` で始まらないものは ValueError で断る。
+    """
+    packet = path.read_text(encoding="utf-8")
+    if not packet:
+        raise ValueError("packet is empty")
+    if len(packet) > MAX_PACKET_CHARS:
+        raise ValueError("review packet exceeds maximum size")
+    if not packet.startswith("[review-loop-child]"):
+        raise ValueError("packet must start with [review-loop-child]")
+    return packet
+
+
 def toml_string_option(name: str, value: str) -> str:
     """Codex の -c に渡す `name="value"` を作る。
 
@@ -274,11 +318,25 @@ def codex_failure_message(returncode: int, trace: str) -> str:
 
 
 def parse_args() -> argparse.Namespace:
+    """コマンドライン引数を読み、使い方の誤りは argparse の形 (終了コード 2) で断る。
+
+    入力: sys.argv。
+    出力: 引数の Namespace。
+    分岐: --check-result だけのときは --repo / --base / --round / --output を求めない。
+    --write-packet のときは --output を求めない。それ以外は今までどおり全部を求める。
+    """
     parser = argparse.ArgumentParser()
-    parser.add_argument("--repo", type=Path, required=True)
-    parser.add_argument("--base", required=True)
-    parser.add_argument("--round", type=int, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--repo", type=Path)
+    parser.add_argument("--base")
+    parser.add_argument("--round", type=int)
+    parser.add_argument("--output", type=Path)
+    packet_group = parser.add_mutually_exclusive_group()
+    packet_group.add_argument("--write-packet", type=Path,
+                              help="Write the review packet to this file (0600) and exit without running Codex")
+    packet_group.add_argument("--packet", type=Path,
+                              help="Pass this packet (made by --write-packet) to Codex verbatim")
+    parser.add_argument("--check-result", type=Path,
+                        help="Only validate this review result JSON (e.g. a Claude reviewer's) and exit")
     parser.add_argument("--codex-bin", default="codex")
     parser.add_argument("--reference-unchanged-copies", action="store_true",
                         help="Reference byte-identical copies of unchanged HEAD blobs; record every path")
@@ -289,7 +347,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--effort", default=DEFAULT_EFFORT,
                         help=f"Codex model_reasoning_effort (default: {DEFAULT_EFFORT})")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.check_result is None:
+        required = ["--repo", "--base", "--round"]
+        if args.write_packet is None:
+            required.append("--output")
+        missing = [name for name in required
+                   if getattr(args, name[2:].replace("-", "_")) is None]
+        if missing:
+            parser.error(f"the following arguments are required: {', '.join(missing)}")
+    return args
 
 
 def main() -> int:
@@ -298,21 +365,35 @@ def main() -> int:
     入力: コマンドライン引数 (対象リポジトリ・基準・ラウンド・出力先・モデル・深さなど)。
     出力: 成功なら 0、入力の不備や Codex の失敗なら 1 (理由は stderr)。
     分岐: モデル・深さの値が不正なら Codex を起動せずに 1 を返す。
+    --check-result は結果 JSON の形だけを確かめて終わる (Claude のレビュアーの結果用)。
+    --write-packet は束を書いて Codex を起動せずに終わる。--packet はその束をそのまま Codex に渡す。
     """
     args = parse_args()
+    if args.check_result is not None:
+        try:
+            validate_result(args.check_result)
+        except (json.JSONDecodeError, OSError, ValueError) as error:
+            print(f"review result invalid: {error}", file=sys.stderr)
+            return 1
+        return 0
     repo = args.repo.resolve()
-    requested_output = args.output.expanduser()
-    if not requested_output.is_absolute():
-        requested_output = Path.cwd() / requested_output
-    output = requested_output.parent.resolve() / requested_output.name
     try:
         model_option = toml_string_option("model", args.model)
         effort_option = toml_string_option("model_reasoning_effort", args.effort)
         focus_paths = normalize_focus_paths(args.focus_path)
         if focus_paths and args.round == 1:
             raise ValueError("focus paths are only allowed from round 2")
-        packet = build_packet(repo, args.base, args.round,
-                              args.reference_unchanged_copies, focus_paths)
+        if args.packet is not None:
+            if focus_paths:
+                raise ValueError("--packet cannot be combined with --focus-path")
+            packet = read_packet_file(args.packet)
+        else:
+            packet = build_packet(repo, args.base, args.round,
+                                  args.reference_unchanged_copies, focus_paths)
+        if args.write_packet is not None:
+            write_packet_file(absolute_path(args.write_packet), packet)
+            return 0
+        output = absolute_path(args.output)
         output.parent.mkdir(parents=True, exist_ok=True)
         if output.is_symlink():
             raise ValueError("output path must not be a symlink")
