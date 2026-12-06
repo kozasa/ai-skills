@@ -78,5 +78,19 @@ class ConvergencePolicyTests(unittest.TestCase):
         self.assertIn("条件付きマージ", self.text)
 
 
+    def test_r1_timeout_scales_with_packet_and_is_recorded(self):
+        """R1 の打ち切りは束の字数で延び、Codex を走らせるたびに所要秒数を記録する。"""
+        self.assertIn("R1 は 600 秒＋束の千字ごとに 6 秒（上限 1800 秒）", self.text)
+        self.assertIn("R2 以降は 600 秒", self.text)
+        self.assertIn("明示した `--timeout` が優先", self.text)
+        self.assertIn("~/.review-loop/codex-timing.jsonl", self.text)
+        self.assertIn("REVIEW_LOOP_TIMING_LOG", self.text)
+        for key in ("packet_chars", "timeout_seconds", "timeout_source", "elapsed_seconds",
+                    "outcome"):
+            self.assertIn(key, self.text)
+        self.assertIn("R1 の Codex は Bash のバックグラウンドで走らせる", self.text)
+        self.assertIn("codex-timing.jsonl で式（6 秒・1800 秒）を見直す", self.text)
+
+
 if __name__ == "__main__":
     unittest.main()
