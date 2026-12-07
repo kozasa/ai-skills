@@ -92,5 +92,28 @@ class ConvergencePolicyTests(unittest.TestCase):
         self.assertIn("codex-timing.jsonl で式（6 秒・1800 秒）を見直す", self.text)
 
 
+    def test_blockers_get_one_line_type_in_log(self):
+        """分類のとき、ブロッカーごとに「どの仕組みの、どんな穴か」の型を 1 行でログに書く。"""
+        self.assertIn("ブロッカーごとに「型」を 1 行", self.text)
+        self.assertIn("どの仕組みの、どんな穴か", self.text)
+        self.assertIn("同じ文言を使う", self.text)
+
+    def test_same_type_blocker_from_r3_stops_as_design_review(self):
+        """R3 以降に前のラウンドと同じ型のブロッカーが出たら「設計の見直し」で打ち切る。今の打ち切り行も残る。"""
+        self.assertIn("R ≥ 3 で、このラウンドのブロッカーのどれかが前のラウンドのブロッカーと同じ型", self.text)
+        self.assertIn("打ち切り理由を「設計の見直し」として記録", self.text)
+        # 今の「同一のブロッカー」と R6 の打ち切りは残す
+        self.assertIn("前のラウンドと同一のブロッカーが再出現", self.text)
+        self.assertIn("R = 6 かつブロッカーが1件以上なら", self.text)
+
+    def test_design_review_report_reason_and_section(self):
+        """理由の行は「設計の見直し: 」で始め、レポートのひな形に論点の節がある。"""
+        self.assertIn("`理由:` の行を「設計の見直し: 」で始める", self.text)
+        self.assertIn("### 設計を見直す論点（設計の見直しで打ち切ったときのみ）", self.text)
+        self.assertIn("続いた型:", self.text)
+        self.assertIn("作り方の候補", self.text)
+        self.assertIn("別の言い回しで書き分けて", self.text)
+
+
 if __name__ == "__main__":
     unittest.main()
