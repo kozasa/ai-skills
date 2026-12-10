@@ -59,7 +59,10 @@ class ConvergencePolicyTests(unittest.TestCase):
         self.assertIn("R1 の 2 体の突き合わせ", self.text)
         self.assertIn("r1_tally.py", self.text)
         self.assertIn("2026-12-20", self.text)
-        self.assertIn("Claude だけが見つけたブロッカーが 0 件", self.text)
+        # やめる線: 本物の Claude だけのブロッカーが a-craft を除いた 100 回あたり 2 件未満 (2026-12-10 の赤ペン)。
+        self.assertIn("--check-prs --gh-owner", self.text)
+        self.assertIn("a-craft を除いた R1 100 回あたり 2 件未満", self.text)
+        self.assertIn("判定: 決められない", self.text)
         for key in ('"source"', '"class"', '"codex"', '"claude"', '"findings"'):
             self.assertIn(key, self.text)
 
