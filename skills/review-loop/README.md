@@ -17,7 +17,7 @@
 - 固定diffはmerge-base以降のbranch差分とHEAD以降の未コミット差分を分離し、base側だけの新規commitを逆向きの削除として扱わない
 - 通常文脈10行、packetは1,000,000文字以下に制限し、Codexの入力上限超過を防止
 - Codexのモデルと深さは既定で `gpt-6.2-sol` / `high` に固定（`--model` / `--effort` で変更可、`--timeout` 既定は R1 が600秒＋束の千字ごとに6秒・上限1800秒、R2以降600秒。明示した値が優先。毎回の所要秒数を `~/.review-loop/codex-timing.jsonl` に残す）。`not supported` で失敗したら `codex --version` を確かめ、CLIを0.169.1以上に上げる
-- R1だけ Claude のサブエージェントを Codex と並べる（同じ束を `--write-packet` / `--packet` で渡し、結果は `--check-result` で確かめる。どちらが見つけたかを `~/.review-loop/r1-sources.jsonl` に残す）。試し: 2026-12-20 ごろ `scripts/r1_tally.py` で数え、Claude だけが見つけたブロッカーが0件ならやめる
+- R1だけ Claude のサブエージェントを Codex と並べる（同じ束を `--write-packet` / `--packet` で渡し、結果は `--check-result` で確かめる。どちらが見つけたかを `~/.review-loop/r1-sources.jsonl` に残す）。試し: 2026-12-20 ごろ `scripts/r1_tally.py --check-prs` で数え、本物の Claude だけのブロッカー（直した PR がマージ済みで取り消されていないもの）が a-craft を除いた R1 100回あたり2件未満ならやめる
 
 ## 最終マージ判定
 
@@ -76,7 +76,7 @@ Claude Codeだけで使う場合は、`skills/review-loop` を `~/.claude/skills
 
 - `SKILL.md`: スキル本体
 - `scripts/codex_review.py`: Codex向けの独立・境界付きレビューランナー
-- `scripts/r1_tally.py`: R1 の 2 体のどちらが見つけたかを数える集計スクリプト
+- `scripts/r1_tally.py`: R1 の 2 体のどちらが見つけたかを数え、リポジトリ別・除く先を除いた数・手間・やめる/続けるの判定を出す集計スクリプト（`--check-prs` のときだけ gh で直した PR を引く）
 - `tests/test_codex_review_runner.py`: ランナーの回帰テスト
 - `tests/test_r1_tally.py`: 集計スクリプトのテスト
 - `tests/test_convergence_policy.py`: 収束方針の契約テスト
