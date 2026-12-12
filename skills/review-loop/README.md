@@ -16,7 +16,8 @@
 - Codexでは固定したdiffを空の一時ディレクトリのread-only新規インスタンスへ渡してレビュー
 - 固定diffはmerge-base以降のbranch差分とHEAD以降の未コミット差分を分離し、base側だけの新規commitを逆向きの削除として扱わない
 - 通常文脈10行、packetは1,000,000文字以下に制限し、Codexの入力上限超過を防止
-- Codexのモデルと深さは既定で `gpt-6.2-sol` / `high` に固定（`--model` / `--effort` で変更可、`--timeout` 既定は R1 が600秒＋束の千字ごとに6秒・上限1800秒、R2以降600秒。明示した値が優先。毎回の所要秒数を `~/.review-loop/codex-timing.jsonl` に残す）。`not supported` で失敗したら `codex --version` を確かめ、CLIを0.169.1以上に上げる
+- Codexのモデルと深さは既定で `gpt-6.2-sol` / `high` に固定（`--model` / `--effort` で変更可、`--timeout` 既定は R1 が600秒＋束の千字ごとに6秒・上限1800秒、R2以降600秒。明示した値が優先。毎回の所要秒数を `~/.review-loop/codex-timing.jsonl` に残す）。既定（Sol high）で `not supported` で失敗したら `codex --version` を確かめ、CLIを0.169.1以上に上げる
+- 危ない件（お金の計算 / 認証や権限 / セキュリティ / 本番 DB の変更やデータ移行 / 原因の分からない不具合の修正 / 前に失敗・やり直しになった件の作り直し。迷ったら当てない）は、R1 の前に 1 回だけ判定し、全ラウンドを `--model gpt-6.3-astra --effort xhigh --hard-reason "<当てた目安>"` で回す。`--hard-reason`（1 行・200 字まで）は codex-timing.jsonl の `hard_reason` に書くだけ（付けなかった回は空）。Astra が断られた・時間切れのときは、`--hard-reason` を残して既定の Sol high で回し直し、そのループの残りも Sol high
 - R1だけ Claude のサブエージェントを Codex と並べる（同じ束を `--write-packet` / `--packet` で渡し、結果は `--check-result` で確かめる。どちらが見つけたかを `~/.review-loop/r1-sources.jsonl` に残す）。試し: 2026-12-20 ごろ `scripts/r1_tally.py --check-prs` で数え、本物の Claude だけのブロッカー（直した PR がマージ済みで取り消されていないもの）が a-craft を除いた R1 100回あたり2件未満ならやめる
 
 ## 最終マージ判定
