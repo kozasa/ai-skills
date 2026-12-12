@@ -38,6 +38,8 @@ DEFAULT_TIMING_LOG = Path("~/.review-loop/codex-timing.jsonl")
 TIMING_LOG_ENV = "REVIEW_LOOP_TIMING_LOG"
 # -c に TOML の文字列として渡すので、引用符や改行で壊れない文字だけを許す。
 CONFIG_VALUE_PATTERN = re.compile(r"[A-Za-z0-9._-]+")
+# --hard-reason (危ない件で当てた目安) の字数の上限。
+MAX_HARD_REASON_CHARS = 200
 # 束に入れるレビューの決まりのファイル名 (基準ブランチの版だけを読む)。
 REVIEW_RULES_FILENAME = "REVIEW.md"
 # 決まりのせいで束が上限を超えたときのエラー文。決まりは黙って落とさず、外し方を案内する。
@@ -457,6 +459,23 @@ def toml_string_option(name: str, value: str) -> str:
     return f'{name}="{value}"'
 
 
+def normalize_hard_reason(value: str) -> str:
+    """--hard-reason の値を記録に書く形にそろえる。
+
+    入力: --hard-reason の文字列 (付けなかった回は空)。
+    出力: 前後の空白を落とした文字列。
+    分岐: 落とした後に改行 (CR / LF) を含む・200 字を超えるときは ValueError で断る
+    (記録の 1 行を壊さないため。呼び出し元は Codex を起動せずに 1 を返す)。
+    """
+    reason = value.strip()
+    if "\r" in reason or "\n" in reason:
+        raise ValueError(f"invalid hard reason (must be one line): {reason!r}")
+    if len(reason) > MAX_HARD_REASON_CHARS:
+        raise ValueError(f"invalid hard reason (over {MAX_HARD_REASON_CHARS} chars): "
+                         f"{len(reason)} chars")
+    return reason
+
+
 def codex_failure_message(returncode: int, trace: str) -> str:
     """Codex が失敗したときのエラー文を作る。
 
@@ -581,6 +600,10 @@ def parse_args() -> argparse.Namespace:
                         help=f"Codex model for the review (default: {DEFAULT_MODEL})")
     parser.add_argument("--effort", default=DEFAULT_EFFORT,
                         help=f"Codex model_reasoning_effort (default: {DEFAULT_EFFORT})")
+    parser.add_argument("--hard-reason", default="",
+                        help="Risk criteria this review was escalated for (e.g. お金の計算); "
+                             f"one line, up to {MAX_HARD_REASON_CHARS} chars; recorded as "
+                             "hard_reason in the timing log (default: empty)")
     parser.add_argument("--timeout", type=positive_int, default=None,
                         help="Codex timeout in seconds (default: R1 600 + 6 per 1000 packet chars, "
                              "max 1800; R2+ 600)")
@@ -671,6 +694,7 @@ def run_codex(args: argparse.Namespace, repo: Path, packet: str, output: Path,
             "outcome": outcome,
             "model": args.model,
             "effort": args.effort,
+            "hard_reason": args.hard_reason,
         })
 
 
@@ -679,7 +703,7 @@ def main() -> int:
 
     入力: コマンドライン引数 (対象リポジトリ・基準・ラウンド・出力先・モデル・深さなど)。
     出力: 成功なら 0、入力の不備や Codex の失敗なら 1 (理由は stderr)。
-    分岐: モデル・深さの値が不正なら Codex を起動せずに 1 を返す。
+    分岐: モデル・深さ・--hard-reason の値が不正なら Codex を起動せずに 1 を返す。
     --check-result は結果 JSON の形だけを確かめて終わる (Claude のレビュアーの結果用)。
     --write-packet は束を書いて Codex を起動せずに終わる。--packet はその束をそのまま Codex に渡す
     (決まりは束を作ったときに入っているので足さない)。
@@ -697,6 +721,8 @@ def main() -> int:
     try:
         model_option = toml_string_option("model", args.model)
         effort_option = toml_string_option("model_reasoning_effort", args.effort)
+        # 危ない件で当てた目安は記録に書くだけ。前後の空白を落とした値で置き換える。
+        args.hard_reason = normalize_hard_reason(args.hard_reason)
         focus_paths = normalize_focus_paths(args.focus_path)
         if focus_paths and args.round == 1:
             raise ValueError("focus paths are only allowed from round 2")

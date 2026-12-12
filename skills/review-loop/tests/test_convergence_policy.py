@@ -94,6 +94,21 @@ class ConvergencePolicyTests(unittest.TestCase):
         self.assertIn("R1 の Codex は Bash のバックグラウンドで走らせる", self.text)
         self.assertIn("codex-timing.jsonl で式（6 秒・1800 秒）を見直す", self.text)
 
+    def test_hard_cases_use_astra_xhigh_and_fall_back_to_sol(self):
+        """危ない件は R1 の前に 1 回だけ判定し、Astra xhigh で回し、断られたら Sol high に回し直す。"""
+        for criterion in ("お金の計算", "認証や権限", "セキュリティ", "本番 DB の変更やデータ移行",
+                          "原因の分からない不具合の修正", "前に失敗・やり直しになった件の作り直し"):
+            self.assertIn(criterion, self.text)
+        self.assertIn("迷ったら危ない件にしない", self.text)
+        self.assertIn("判定はループの途中で変えない", self.text)
+        self.assertIn("危ない件: なし → gpt-6.2-sol / high", self.text)
+        self.assertIn('`--model gpt-6.3-astra --effort xhigh --hard-reason "<当てた目安>"`', self.text)
+        self.assertIn("Astra → Sol high に回し直し", self.text)
+        self.assertIn("`--hard-reason` は残す", self.text)
+        self.assertIn("`hard_reason`", self.text)
+        self.assertIn("使ったモデル:", self.text)
+        self.assertIn("2026-12-26", self.text)
+
 
     def test_blockers_get_one_line_type_in_log(self):
         """分類のとき、ブロッカーごとに「どの仕組みの、どんな穴か」の型を 1 行でログに書く。"""
