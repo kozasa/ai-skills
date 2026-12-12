@@ -924,7 +924,8 @@ output.write_text(json.dumps({'blockers': [], 'follow_ups': [], 'suggestions': [
                 record = records[-1]
                 self.assertEqual(set(record), {
                     "ts", "repo", "round", "packet_chars", "timeout_seconds",
-                    "timeout_source", "elapsed_seconds", "outcome", "model", "effort"})
+                    "timeout_source", "elapsed_seconds", "outcome", "model", "effort",
+                    "hard_reason"})
                 self.assertEqual(record["outcome"], outcome)
                 self.assertEqual(record["timeout_source"], source)
                 if seconds is not None:
@@ -938,6 +939,59 @@ output.write_text(json.dumps({'blockers': [], 'follow_ups': [], 'suggestions': [
                     self.assertIn("timed out after 1s", result.stderr)
         self.assertEqual(stat.S_IMODE(self.timing_log.stat().st_mode), 0o600)
         self.assertNotIn(str(self.repo), self.timing_log.read_text())
+
+    def test_hard_reason_is_recorded_after_existing_keys(self):
+        """--hard-reason を付けると、前後の空白を落とした値が既存のキーの後ろに入る。"""
+        cases = (
+            ((), ""),
+            (("--hard-reason", "お金の計算"), "お金の計算"),
+            (("--hard-reason", "  認証や権限・セキュリティ \t"), "認証や権限・セキュリティ"),
+            (("--hard-reason", "あ" * 200), "あ" * 200),
+        )
+        for index, (extra, expected) in enumerate(cases):
+            with self.subTest(extra=extra):
+                result = self._runner_cli(
+                    "--repo", str(self.repo), "--base", "main", "--round", "1",
+                    "--output", str(self.root / f"hard-{index}.json"), "--timeout", "10",
+                    "--model", "gpt-6.3-astra", "--effort", "xhigh", *extra,
+                    codex_bin=self._fake_codex(), capture=self._capture_dir(f"hard-{index}"))
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                record = self._timing_records()[-1]
+                self.assertEqual(list(record), [
+                    "ts", "repo", "round", "packet_chars", "timeout_seconds",
+                    "timeout_source", "elapsed_seconds", "outcome", "model", "effort",
+                    "hard_reason"])
+                self.assertEqual(record["hard_reason"], expected)
+                self.assertEqual(record["model"], "gpt-6.3-astra")
+                self.assertEqual(record["effort"], "xhigh")
+                self.assertEqual(record["outcome"], "ok")
+
+    def test_hard_reason_with_packet_is_recorded(self):
+        """2 体目の流れ (--packet) でも --hard-reason が記録に入る。"""
+        packet = self._write_packet_of(1_000)
+
+        result = self._runner_cli(
+            "--repo", str(self.repo), "--base", "main", "--round", "1",
+            "--output", str(self.root / "hard-packet.json"), "--packet", str(packet),
+            "--hard-reason", "本番 DB の変更やデータ移行",
+            codex_bin=self._fake_codex(), capture=self._capture_dir("hard-packet"))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._timing_records()[0]["hard_reason"], "本番 DB の変更やデータ移行")
+
+    def test_rejects_invalid_hard_reason_without_starting_codex(self):
+        """改行入り・201 字の --hard-reason は失敗 (終了コード 1) にし、Codex も記録も出さない。"""
+        for value in ("お金の計算\nセキュリティ", "お金の計算\rx", "あ" * 201, " " + "あ" * 201):
+            with self.subTest(value=value):
+                capture = self._capture_dir(f"hard-invalid-{abs(hash(value))}")
+
+                result = self._run_runner(capture, self._fake_codex(), "--hard-reason", value)
+
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("invalid hard reason", result.stderr)
+                self.assertFalse((capture / "args.json").exists())
+                self.assertFalse(self.timing_log.exists())
 
     def test_repo_name_uses_main_repository_for_worktree(self):
         """worktree から走らせても、記録の repo は元のリポジトリ名になる。"""
