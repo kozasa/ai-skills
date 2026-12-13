@@ -80,6 +80,19 @@ class ConvergencePolicyTests(unittest.TestCase):
         self.assertIn("フォローアップだけが残る", self.text)
         self.assertIn("条件付きマージ", self.text)
 
+    def test_follow_ups_only_for_three_kinds_and_minor_defects_are_suggestions(self):
+        """フォローアップは 3 つに当たるものだけ。当たらない欠陥は気になった程度として提案に入れ、課題にしない。"""
+        for kind in ("利用者・受け手に見える誤り", "データ・記録の誤りや消失",
+                     "安全（権限・外部送信・お金・削除）"):
+            self.assertIn(kind, self.text)
+        self.assertIn("`[気になった程度]`", self.text)
+        self.assertIn("書く時点で分ける", self.text)
+        self.assertIn("に当たらなければ親が提案（気になった程度）に分類する", self.text)
+        self.assertIn("気になった程度は課題を作らず", self.text)
+        self.assertIn("気になった程度も提案と同じく判定を下げない", self.text)
+        self.assertIn("- [気になった程度] <指摘>（課題にしない理由: 3 つのどれにも当たらない）", self.text)
+        self.assertNotIn("影響が限定され、今回の変更を危険にせず", self.text)
+
 
     def test_r1_timeout_scales_with_packet_and_is_recorded(self):
         """R1 の打ち切りは束の字数で延び、Codex を走らせるたびに所要秒数を記録する。"""
