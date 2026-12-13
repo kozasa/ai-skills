@@ -262,9 +262,13 @@ Classify findings into three groups. Use blockers only for defects that make thi
 unsafe to merge now, including security, data corruption, authentication, or a broken core
 workflow. Regressions that can mix up values or corrupt data (writing or sending to the
 wrong ID, row, amount, or recipient, or breaking existing data) are always blockers, even when
-their impact looks small. Use follow_ups for real but bounded defects that can be tracked separately without
-making this change unsafe. Use suggestions for preferences, improvements, and uncertain
-concerns. Return JSON matching the supplied schema. Use repository-relative file paths and
+their impact looks small. Use follow_ups only for clear defects outside this change's scope
+that fall into one of three kinds: user- or recipient-visible errors (screens, output, sent
+messages, numbers people read), wrong or lost data or records, or
+safety (permissions, external sending, money, deletion). Put other clear defects that fit none of the three (for example
+rare edge cases in internal tools, doc/code mismatches, test or process improvements) in
+suggestions, together with preferences, improvements, and uncertain concerns. Do not add any
+label or prefix to their message. Return JSON matching the supplied schema. Use repository-relative file paths and
 exact changed-line references. Return empty arrays when no findings.
 
 <review-data nonce="{nonce}">

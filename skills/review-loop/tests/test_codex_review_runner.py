@@ -1293,6 +1293,20 @@ output.write_text(json.dumps({'blockers': [], 'follow_ups': [], 'suggestions': [
         self.assertIn("wrong ID, row, amount, or recipient", header)
         self.assertIn("are always blockers", header)
 
+    def test_packet_header_limits_follow_ups_to_three_kinds(self):
+        """follow_ups は見える誤り・データや記録の誤り・安全の 3 つだけで、それ以外の明確な欠陥は suggestions。"""
+        result, text = self._write_packet_with("follow-up-split")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        header = text[:text.index("<review-data nonce=")]
+        self.assertIn("user- or recipient-visible errors", header)
+        self.assertIn("wrong or lost data or records", header)
+        self.assertIn("safety (permissions, external sending, money, deletion)", header)
+        self.assertIn("rare edge cases in internal tools", header)
+        self.assertIn("doc/code mismatches", header)
+        self.assertIn("test or process improvements", header)
+        self.assertNotIn("real but bounded defects that can be tracked separately", header)
+
     def test_repository_without_review_md_works_as_before(self):
         """REVIEW.md が無いリポジトリでは決まりの区切りを入れず、stderr に `review rules: none` を出す。"""
         result, text = self._write_packet_with("rules-none")
