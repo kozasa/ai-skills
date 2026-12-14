@@ -143,12 +143,13 @@ R1は変更全体を対象とする。R2以降は修正差分と影響範囲に�
   7. 記録: ログに「R1 の 2 体の突き合わせ」の節（各指摘の印・最終の分類・片方だけの指摘の確かめ結果・各体の状態）を書く。
      加えて `~/.review-loop/r1-sources.jsonl` に 1 行足す（ディレクトリがなければ `mkdir -p`）。形:
      `{"ts": "<ISO8601>", "repo": "<リポジトリ名>", "log_path": "<ログの絶対パス>", "codex": "ok|failed|skipped", "claude": "ok|failed|skipped", "findings": [{"source": "both|codex|claude", "class": "blocker|follow_up|suggestion|dismissed", "file": "<パス>", "summary": "<1 行>"}]}`。
-     Agent ツールが無く 2 体目を立てなかった R1 は `"claude": "skipped"` とする。
+     Agent ツールが無く 2 体目を立てなかった R1 は `"claude": "skipped"` とする（auto-ship が小さい差分で 2 体目を立てなかった回も `"claude": "skipped"`・`"claude_skip": "small_diff"` になる）。
   8. 試しの期間: 2026-12-06 から 2 週間（2026-12-20 ごろ）
      `python3 <skill-dir>/scripts/r1_tally.py --since 2026-12-06 --check-prs --gh-owner <owner> --misses <Orchestrator>/requests/_leftovers/misses.json`
      で数える（Orchestrator は例えば `~/dev/ai/Orchestrator`）。
      線: 本物の Claude だけのブロッカー（直した PR がマージ済みで、あとで取り消されていないもの）が、
      a-craft を除いた R1 100 回あたり 2 件未満ならこの 2 体目をやめる。2 件以上なら続ける。
+     分母は Claude が ok だった R1（2 体目を立てなかった skipped・失敗した failed の回は数えない）。
      出力の最後の行が「判定: 決められない」なら、一覧の「不明」を人がログの「R1 の 2 体の突き合わせ」の節で見て決める。
      a-craft を除くのは、12/10 時点で R1 の 64% が a-craft の仕様書の件で、ほかのリポジトリと性質が違うため。
      親が確かめる手間（確かめた件数）と misses.json の見逃しの率は参考として読み、線には使わない。

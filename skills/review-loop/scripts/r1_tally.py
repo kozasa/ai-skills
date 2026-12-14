@@ -155,16 +155,20 @@ def by_repo(records: list[dict]) -> dict:
     """リポジトリ別の内訳を作る。
 
     入力: 記録の list。
-    出力: {repo: {"rounds": n, "claude_only": {分類: n}, "blockers": {見つけた側: n}}} (repo 名の順)。
+    出力: {repo: {"rounds": n, "claude_ok_rounds": n, "claude_only": {分類: n}, "blockers": {見つけた側: n}}}
+          (repo 名の順)。claude_ok_rounds は Claude が ok だった R1 の回数。
     """
     result: dict = {}
     for record in records:
         entry = result.setdefault(repo_of(record), {
             "rounds": 0,
+            "claude_ok_rounds": 0,
             "claude_only": {klass: 0 for klass in CLASSES},
             "blockers": {source: 0 for source in SOURCES},
         })
         entry["rounds"] += 1
+        if record["claude"] == "ok":
+            entry["claude_ok_rounds"] += 1
         for finding in record["findings"]:
             if finding["source"] == "claude":
                 entry["claude_only"][finding["class"]] += 1
@@ -173,22 +177,28 @@ def by_repo(records: list[dict]) -> dict:
     return dict(sorted(result.items()))
 
 
+def claude_ok_rounds(records: list[dict]) -> int:
+    """Claude が ok だった R1 の回数を数える (100 回あたり・1 回あたりの分母)。"""
+    return sum(1 for record in records if record["claude"] == "ok")
+
+
 def counts(records: list[dict]) -> dict:
     """R1 回数・Claude が ok だった回数・Claude だけのブロッカー数・100 回あたりを数える。
 
     入力: 記録の list (全部か、除く先を除いたもの)。
     出力: {"rounds", "claude_ok_rounds", "claude_only_blockers", "blockers_per_100"} の dict。
+          blockers_per_100 の分母は Claude が ok だった R1 (skipped・failed の回は Claude が見ていないので数えない)。
     """
-    rounds = len(records)
+    ok_rounds = claude_ok_rounds(records)
     blockers = sum(
         1 for record in records for finding in record["findings"]
         if finding["source"] == "claude" and finding["class"] == "blocker"
     )
     return {
-        "rounds": rounds,
-        "claude_ok_rounds": sum(1 for record in records if record["claude"] == "ok"),
+        "rounds": len(records),
+        "claude_ok_rounds": ok_rounds,
         "claude_only_blockers": blockers,
-        "blockers_per_100": per_100(blockers, rounds),
+        "blockers_per_100": per_100(blockers, ok_rounds),
     }
 
 
@@ -196,10 +206,10 @@ def effort(records: list[dict]) -> dict:
     """親が確かめる手間 (Claude だけの指摘を確かめた件数) を数える。
 
     入力: 記録の list。
-    出力: 総数 (4 分類の和)・R1 1 回あたり・dismissed の数と割合・ブロッカー 1 件あたりの dict。
-          割り算の分母が 0 のときは None。
+    出力: 総数 (4 分類の和)・Claude が ok の R1 1 回あたり・dismissed の数と割合・ブロッカー 1 件あたりの dict。
+          割り算の分母が 0 のときは None。1 回あたりの分母は Claude が ok の回 (Claude だけの指摘はその回にしか出ない)。
     """
-    rounds = len(records)
+    ok_rounds = claude_ok_rounds(records)
     by_class = {klass: 0 for klass in CLASSES}
     for record in records:
         for finding in record["findings"]:
@@ -208,7 +218,7 @@ def effort(records: list[dict]) -> dict:
     total = sum(by_class.values())
     return {
         "claude_only_checked": total,
-        "per_round": None if rounds == 0 else total / rounds,
+        "per_round": None if ok_rounds == 0 else total / ok_rounds,
         "dismissed": by_class["dismissed"],
         "dismissed_ratio": None if total == 0 else by_class["dismissed"] / total,
         "per_blocker": None if by_class["blocker"] == 0 else total / by_class["blocker"],
@@ -416,22 +426,23 @@ def decide(kept: dict, stop_below: float, pr_counts: dict | None) -> tuple[str, 
     入力: 除く先を除いた counts、線 (100 回あたり)、本物の判定の件数 (--check-prs なしなら None)。
     出力: (判定の 1 行, 判定に使った率の dict)。
     分岐: R1 が 0 回・Claude が一度も ok でない → 決められない。
+          率の分母はどれも Claude が ok だった R1 の回数。
           --check-prs なし → 全部を上限とした率が線未満なら やめる、そうでなければ 決められない。
           --check-prs あり → 不明を数えた率・数えない率が両方線未満なら やめる、両方線以上なら 続ける、分かれたら 決められない。
     """
-    rounds = kept["rounds"]
-    if rounds == 0:
+    if kept["rounds"] == 0:
         return "判定: 決められない（R1 が 0 回）", {}
-    if kept["claude_ok_rounds"] == 0:
+    ok_rounds = kept["claude_ok_rounds"]
+    if ok_rounds == 0:
         return "判定: 決められない（Claude が一度も動いていない）", {}
     if pr_counts is None:
-        upper = per_100(kept["claude_only_blockers"], rounds)
+        upper = per_100(kept["claude_only_blockers"], ok_rounds)
         rates = {"upper": upper}
         if upper < stop_below:
             return "判定: やめる", rates
         return "判定: 決められない（--check-prs で本物を数える）", rates
-    low = per_100(pr_counts["本物"], rounds)
-    high = per_100(pr_counts["本物"] + pr_counts["不明"], rounds)
+    low = per_100(pr_counts["本物"], ok_rounds)
+    high = per_100(pr_counts["本物"] + pr_counts["不明"], ok_rounds)
     rates = {"real": low, "real_with_unknown": high}
     if high < stop_below:
         return "判定: やめる", rates
@@ -448,7 +459,7 @@ def fmt(value: float | None, digits: int = 1) -> str:
 def effort_line(label: str, data: dict) -> str:
     """手間の 1 行を作る。"""
     ratio = "-" if data["dismissed_ratio"] is None else f"{data['dismissed_ratio'] * 100:.0f}%"
-    return (f"  {label}: 確かめた {data['claude_only_checked']} 件 / R1 1 回あたり {fmt(data['per_round'])} 件"
+    return (f"  {label}: 確かめた {data['claude_only_checked']} 件 / Claude ok の R1 1 回あたり {fmt(data['per_round'])} 件"
             f" / dismissed {data['dismissed']} 件 ({ratio}) / ブロッカー 1 件あたり {fmt(data['per_blocker'])} 件")
 
 
@@ -476,15 +487,16 @@ def format_text(summary: dict, report: dict | None = None) -> str:
 
 def report_lines(report: dict) -> list[str]:
     """足した集計 (リポジトリ別・除く先・手間・本物の判定・見逃し) の行を作る。"""
-    lines = ["リポジトリ別 (R1 回数 / Claude だけの分類 / ブロッカーの見つけた側):"]
+    lines = ["リポジトリ別 (R1 回数 / Claude ok の回数 / Claude だけの分類 / ブロッカーの見つけた側):"]
     for repo, entry in report["by_repo"].items():
         claude_only = " ".join(f"{klass}={entry['claude_only'][klass]}" for klass in CLASSES)
         blockers = " ".join(f"{source}={entry['blockers'][source]}" for source in SOURCES)
-        lines.append(f"  {repo}: R1={entry['rounds']} / {claude_only} / blocker {blockers}")
+        lines.append(f"  {repo}: R1={entry['rounds']} / Claude ok={entry['claude_ok_rounds']} / {claude_only} / blocker {blockers}")
     excluded = ", ".join(report["excluded_repos"]) or "なし"
     for label, data in (("全部", report["all"]), (f"除く先 ({excluded}) を除く", report["kept"])):
-        lines.append(f"{label}: R1 {data['rounds']} 回 / Claude だけのブロッカー {data['claude_only_blockers']} 件"
-                     f" / 100 回あたり {fmt(data['blockers_per_100'])} 件")
+        lines.append(f"{label}: R1 {data['rounds']} 回（Claude ok {data['claude_ok_rounds']} 回）"
+                     f" / Claude だけのブロッカー {data['claude_only_blockers']} 件"
+                     f" / Claude ok の R1 100 回あたり {fmt(data['blockers_per_100'])} 件")
     lines.append("親が確かめる手間 (Claude だけの指摘。参考で、線には使わない):")
     lines.append(effort_line("全部", report["effort"]["all"]))
     lines.append(effort_line("除く先を除く", report["effort"]["kept"]))
@@ -510,9 +522,9 @@ def report_lines(report: dict) -> list[str]:
     rates = report["decision_rates"]
     line_text = fmt(report["stop_below"])
     if "upper" in rates:
-        lines.append(f"線 {line_text} 件/100 回 と比べる率: 上限 (本物の判定前) {fmt(rates['upper'])}")
+        lines.append(f"線 {line_text} 件/Claude ok の R1 100 回 と比べる率: 上限 (本物の判定前) {fmt(rates['upper'])}")
     elif rates:
-        lines.append(f"線 {line_text} 件/100 回 と比べる率: 本物だけ {fmt(rates['real'])}"
+        lines.append(f"線 {line_text} 件/Claude ok の R1 100 回 と比べる率: 本物だけ {fmt(rates['real'])}"
                      f" / 不明も本物に数える {fmt(rates['real_with_unknown'])}")
     return lines
 
@@ -564,7 +576,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--exclude-repo", action="append", metavar="NAME",
                         help=f"判定から除く repo (繰り返し可。1 回でも渡すと既定 {', '.join(DEFAULT_EXCLUDE)} を置き換える)")
     parser.add_argument("--stop-below", type=float, default=DEFAULT_STOP_BELOW,
-                        help=f"やめる線: R1 100 回あたりの本物のブロッカー数 (既定 {DEFAULT_STOP_BELOW})")
+                        help=f"やめる線: Claude が ok の R1 100 回あたりの本物のブロッカー数 (既定 {DEFAULT_STOP_BELOW})")
     parser.add_argument("--check-prs", action="store_true",
                         help="gh で直した PR を引き、Claude だけのブロッカーが本物かを判定する (ネットに出る)")
     parser.add_argument("--gh-owner", help="--check-prs で使う GitHub の owner")
