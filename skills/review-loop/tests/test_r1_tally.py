@@ -341,6 +341,87 @@ class R1TallyDecisionTest(unittest.TestCase):
 
         self.assertEqual(data["decision"], "判定: 決められない（Claude が一度も動いていない）")
 
+    def test_per_100_denominator_is_claude_ok_rounds(self):
+        """skipped・failed の R1 は 100 回あたりの分母に入れない (ok 2 回 + skipped 2 回 + ブロッカー 1 件 → 50.0)。"""
+        self._write(*self._rounds("beta", 2, blockers=1), *self._rounds("beta", 2, claude="skipped"))
+
+        data = self._json()
+
+        self.assertEqual(data["kept"]["rounds"], 4)
+        self.assertEqual(data["kept"]["claude_ok_rounds"], 2)
+        self.assertAlmostEqual(data["kept"]["blockers_per_100"], 50.0)
+        self.assertAlmostEqual(data["decision_rates"]["upper"], 50.0)
+
+    def test_failed_rounds_not_in_denominator(self):
+        """failed の R1 も分母に入れない (ok 1 回 + failed 3 回 + ブロッカー 1 件 → 100.0)。"""
+        self._write(*self._rounds("beta", 1, blockers=1), *self._rounds("beta", 3, claude="failed"))
+
+        data = self._json()
+
+        self.assertEqual(data["all"]["claude_ok_rounds"], 1)
+        self.assertAlmostEqual(data["all"]["blockers_per_100"], 100.0)
+
+    def test_decision_upper_divides_by_claude_ok(self):
+        """--check-prs なしの上限は ok の回で割る。全 R1 で割れば線未満でも、ok の回で割って線以上なら やめない。"""
+        # 全 100 回で割れば 1.0 (線 2.0 未満) だが、ok 40 回で割ると 2.5 (線以上)。
+        self._write(*self._rounds("beta", 40, blockers=1), *self._rounds("beta", 60, claude="skipped"))
+
+        data = self._json()
+
+        self.assertAlmostEqual(data["decision_rates"]["upper"], 2.5)
+        self.assertEqual(data["decision"], "判定: 決められない（--check-prs で本物を数える）")
+
+    def test_check_prs_rates_divide_by_claude_ok(self):
+        """--check-prs ありの本物だけ・不明も数える率も ok の回で割る。"""
+        # ブロッカー 2 件 (本物 1・不明 1) + ok 8 回 + skipped 10 回 → ok は 10 回。
+        self._write(*self._branch_records(["kozasa/fix-a", "kozasa/fix-b"], 10),
+                    *self._rounds("beta", 10, claude="skipped"))
+        self._fake_gh({
+            "kozasa/fix-a": [{"number": 5, "state": "MERGED", "mergedAt": "2026-12-08T00:00:00Z",
+                              "url": "u5", "mergeCommit": {"oid": "abcdef1234567"}}],
+        })
+
+        data = self._json("--check-prs", "--gh-owner", "owner")
+
+        self.assertAlmostEqual(data["decision_rates"]["real"], 10.0)
+        self.assertAlmostEqual(data["decision_rates"]["real_with_unknown"], 20.0)
+
+    def test_by_repo_and_effort_use_claude_ok_rounds(self):
+        """リポジトリ別に Claude ok の回数を出し、手間の 1 回あたりも ok の回で割る。"""
+        self._write(
+            record(TS, repo="beta", findings=[("claude", "suggestion"), ("claude", "dismissed")]),
+            record(TS, repo="beta", claude="skipped", findings=[("codex", "blocker")]),
+            record(TS, repo="beta", claude="failed"),
+            record(TS, repo="gamma", claude="skipped"),
+        )
+
+        data = self._json()
+
+        self.assertEqual(data["by_repo"]["beta"]["rounds"], 3)
+        self.assertEqual(data["by_repo"]["beta"]["claude_ok_rounds"], 1)
+        self.assertEqual(data["by_repo"]["gamma"]["claude_ok_rounds"], 0)
+        self.assertAlmostEqual(data["effort"]["kept"]["per_round"], 2.0)
+
+    def test_effort_per_round_none_without_claude_ok(self):
+        """Claude が ok の回が 0 なら手間の 1 回あたりは None。"""
+        self._write(*self._rounds("beta", 3, claude="skipped"))
+
+        self.assertIsNone(self._json()["effort"]["kept"]["per_round"])
+
+    def test_text_shows_claude_ok_denominator(self):
+        """文の出力で、分母が Claude ok の回だと分かる行を出す。"""
+        self._write(*self._rounds("beta", 2, blockers=1), *self._rounds("beta", 2, claude="skipped"))
+
+        code, out, err = self._main()
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("全部: R1 4 回（Claude ok 2 回） / Claude だけのブロッカー 1 件"
+                      " / Claude ok の R1 100 回あたり 50.0 件", out)
+        self.assertIn("除く先 (a-craft) を除く: R1 4 回（Claude ok 2 回）", out)
+        self.assertIn("  beta: R1=4 / Claude ok=2 / ", out)
+        self.assertIn("線 2.0 件/Claude ok の R1 100 回 と比べる率: 上限 (本物の判定前) 50.0", out)
+        self.assertIn("Claude ok の R1 1 回あたり 0.5 件", out)
+
     def test_check_prs_requires_owner(self):
         """--check-prs に --gh-owner が無ければ使い方の誤り (終了コード 2)。"""
         self._write(*self._rounds("beta", 1))
