@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 from datetime import datetime
 import hashlib
 import json
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import BinaryIO
 
 
 # Codex turn/start は現在1,048,576文字が上限なので、固定packetを
@@ -22,6 +24,13 @@ import time
 MAX_PACKET_CHARS = 1_000_000
 MAX_UTF8_BYTES_PER_CHAR = 4
 BINARY_PROBE_BYTES = 8192
+# 失敗時に読む Codex のトレースの上限。診断は最後に出るので末尾だけを読む。
+TRACE_TAIL_BYTES = 64 * 1024
+# Codex 自身が出す、モデル・CLI の非対応のエラー行。トレースには束 (差分) とレビュアーの出力も
+# 混ざるので、行頭が ERROR: / Error: の行だけを見る。
+UNSUPPORTED_ERROR_PATTERN = re.compile(
+    r"^(?:ERROR|Error):.*(?:\bmodel\b.*\bnot supported\b|requires a newer version of Codex)",
+    re.MULTILINE)
 
 # レビューに使うモデルと深さの既定。CLI の既定に任せると更新のたびに
 # 知らないうちに変わるため、ここで固定する。
@@ -68,13 +77,20 @@ def run_git(repo: Path, *args: str, max_bytes: int) -> str:
 
 
 def is_binary_file(path: Path) -> bool:
-    """先頭部分だけを読み、レビュー本文へ展開すべきテキストかを判定する。"""
+    """先頭部分だけを読み、レビュー本文へ展開すべきテキストかを判定する。
+
+    入力: ファイルのパス。
+    出力: NUL を含むか UTF-8 でなければ True (binary)。
+    分岐: 先頭部分の後ろに続きがあるときだけ、末尾で切れた文字を許す。
+    ファイルがそこで終わっているのに文字が途中なら binary。
+    """
     with path.open("rb") as file:
         sample = file.read(BINARY_PROBE_BYTES)
+        has_more = bool(file.read(1))
     if b"\0" in sample:
         return True
     try:
-        sample.decode("utf-8")
+        codecs.getincrementaldecoder("utf-8")().decode(sample, final=not has_more)
     except UnicodeDecodeError:
         return True
     return False
@@ -141,7 +157,7 @@ def changed_paths(repo: Path, base: str, focus_paths: tuple[str, ...]) -> list[s
                              revision, "--", *pathspecs, max_bytes=limit).split("\0"))
     focused = set(focus_paths)
     for relative in run_git(repo, "ls-files", "-z", "--others", "--exclude-standard",
-                            max_bytes=limit).split("\0"):
+                            "--", *pathspecs, max_bytes=limit).split("\0"):
         if not focused or relative in focused:
             names.add(relative)
     names.discard("")
@@ -237,7 +253,9 @@ def build_packet(repo: Path, base: str, round_number: int,
 
     入力: 対象リポジトリ・基準・ラウンド・未変更コピーの参照可否・focus-path・決まりの (出所, 中身)。
     出力: Codex / R1 の Claude に渡す束の文字列。
-    分岐: 上限を超えたら ValueError。差分の後に足す決まりで超えたときは、
+    分岐: focus-path があれば status・差分・未追跡の一覧を集める時点でその範囲に絞る。
+    未追跡ファイルが binary か、途中に UTF-8 でないバイトがあれば、本文の代わりに大きさだけを入れる。
+    上限を超えたら ValueError。差分の後に足す決まりで超えたときは、
     --no-review-rules で外せる旨のエラー文にする (決まりは黙って落とさない)。
     """
     nonce = secrets.token_hex(16)
@@ -293,14 +311,15 @@ exact changed-line references. Return empty arrays when no findings.
     if focus_paths:
         append("\n## Review scope\n\nThis is a focused review of the fixes and their affected paths. "
                "Do not report unrelated defects outside these paths.\n")
+    pathspecs = tuple(f":(literal){path}" for path in focus_paths)
     status = run_git(
         repo,
         "status",
         "--short",
+        "--", *pathspecs,
         max_bytes=remaining() * MAX_UTF8_BYTES_PER_CHAR,
     )
     append(f"\n## Git status\n\n{status or '(clean)'}\n")
-    pathspecs = tuple(f":(literal){path}" for path in focus_paths)
     committed_diff = run_git(
         repo,
         "diff",
@@ -330,6 +349,7 @@ exact changed-line references. Return empty arrays when no findings.
         "-z",
         "--others",
         "--exclude-standard",
+        "--", *pathspecs,
         max_bytes=remaining() * MAX_UTF8_BYTES_PER_CHAR,
     ).split("\0")
     sources = unchanged_blob_sources(repo, base) if reference_unchanged_copies else {}
@@ -353,7 +373,10 @@ exact changed-line references. Return empty arrays when no findings.
         elif file_size > remaining() * MAX_UTF8_BYTES_PER_CHAR:
             raise ValueError("review packet exceeds maximum size")
         else:
-            content = path.read_bytes().decode("utf-8")
+            try:
+                content = path.read_bytes().decode("utf-8")
+            except UnicodeDecodeError:
+                content = f"<binary file: {file_size} bytes>"
         display_name = json.dumps(relative, ensure_ascii=False)
         append(f"\n### Untracked: {display_name}\n\n{content}\n")
 
@@ -480,17 +503,34 @@ def normalize_hard_reason(value: str) -> str:
     return reason
 
 
+def read_trace_tail(trace: BinaryIO) -> str:
+    """Codex のトレースの末尾だけを文字列にして返す。
+
+    入力: バイナリで開いたトレースのファイル。
+    出力: 末尾 TRACE_TAIL_BYTES までの文字列。デコードできないバイトは置き換える。
+    分岐: 上限を超えて途中から読んだときは、行頭が分からない最初の行を捨てる。
+    """
+    size = trace.seek(0, os.SEEK_END)
+    start = max(0, size - TRACE_TAIL_BYTES)
+    trace.seek(start)
+    data = trace.read(TRACE_TAIL_BYTES)
+    if start:
+        data = data.partition(b"\n")[2]
+    return data.decode("utf-8", errors="replace")
+
+
 def codex_failure_message(returncode: int, trace: str) -> str:
     """Codex が失敗したときのエラー文を作る。
 
-    入力: Codex の終了コードと、その stdout/stderr を合わせたトレース。
+    入力: Codex の終了コードと、その stdout/stderr を合わせたトレース (末尾だけでよい)。
     出力: 呼び出し元へ返すエラー文。
-    分岐: トレースに `not supported` があれば、モデル指定を受け付けない古い CLI の
-    可能性が高いので、CLI を上げる案内を足す。-c を外した自動のやり直しはしない
+    分岐: Codex 自身のエラー行 (行頭が ERROR: / Error:) がモデル・CLI の非対応を示すときだけ、
+    古い CLI の可能性が高いので、CLI を上げる案内を足す。束やレビュアーの出力に
+    `not supported` があるだけでは足さない。-c を外した自動のやり直しはしない
     (どのモデルでレビューしたか分からなくなるため)。
     """
     message = f"codex exec exited with status {returncode}"
-    if "not supported" in trace:
+    if UNSUPPORTED_ERROR_PATTERN.search(trace):
         message += ("; Codex CLI が古い可能性があります。`codex --version` を確かめ、"
                     "0.169.1 以上に上げてください")
     return message
@@ -667,7 +707,7 @@ def run_codex(args: argparse.Namespace, repo: Path, packet: str, output: Path,
                     str(output),
                     "-",
                 ]
-                with tempfile.TemporaryFile(mode="w+") as trace:
+                with tempfile.TemporaryFile() as trace:
                     result = subprocess.run(
                         command,
                         input=packet,
@@ -676,10 +716,10 @@ def run_codex(args: argparse.Namespace, repo: Path, packet: str, output: Path,
                         text=True,
                         timeout=timeout_seconds,
                     )
-                    trace.seek(0)
-                    trace_text = trace.read()
-                if result.returncode != 0:
-                    raise RuntimeError(codex_failure_message(result.returncode, trace_text))
+                    # 成功時はトレースを読まない (大きさや文字コードで正しい結果を失敗にしない)。
+                    if result.returncode != 0:
+                        raise RuntimeError(codex_failure_message(result.returncode,
+                                                                 read_trace_tail(trace)))
             validate_result(output)
             outcome = "ok"
         except subprocess.TimeoutExpired:
