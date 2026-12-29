@@ -145,6 +145,32 @@ class ConvergencePolicyTests(unittest.TestCase):
         self.assertIn("作り方の候補", self.text)
         self.assertIn("別の言い回しで書き分けて", self.text)
 
+    def test_unavailable_independent_review_is_not_mergeable(self):
+        """独立レビューを実行できずに打ち切ったら、gates が通っていてもマージ非推奨にする。"""
+        verdict = self.text.split("1. **マージ非推奨**", 1)[1].split("2. **条件付きマージ**", 1)[0]
+        self.assertIn("独立レビューを実行できずに打ち切った", verdict)
+        self.assertIn("gates が通っていても指摘ゼロとして扱わない", verdict)
+        self.assertIn("R1 で 2 体のうち片方が動いて続けた場合は当たらない", verdict)
+
+    def test_gate_repair_paths_are_in_next_round_scope(self):
+        """gates の修復で変えたファイルも、次のラウンドの対象パスに入れる。"""
+        target = self.text.split("## レビュー対象", 1)[1].split("## 準備", 1)[0]
+        self.assertIn("フィックスと gates の修復の両方で記録したパス", target)
+        self.assertIn("フィックスと quality gates の修復で実際に変更したファイル", self.text)
+        self.assertIn("直前のフィックスと gates の修復の両方で記録した対象パスだけをレビューする", self.text)
+        gates = self.text.split("### 5. 検証と正常終了判定", 1)[1].split("### 6.", 1)[0]
+        self.assertIn("修復で変えたファイル（と安全性の確認に要る変更済みファイル）も次のラウンドの対象パスとして", gates)
+
+    def test_follow_ups_without_beads_use_github_issue_or_block_merge(self):
+        """Beads が使えなければ GitHub issue で追跡し、追跡先が無いものが残ればマージ非推奨にする。"""
+        gates = self.text.split("### 5. 検証と正常終了判定", 1)[1].split("### 6.", 1)[0]
+        self.assertIn("既存の GitHub issue を探し", gates)
+        self.assertIn("`gh issue create`", gates)
+        self.assertIn("その URL を追跡先", gates)
+        verdict = self.text.split("1. **マージ非推奨**", 1)[1].split("2. **条件付きマージ**", 1)[0]
+        self.assertIn("追跡先の無いフォローアップ", verdict)
+        self.assertIn("Beads <issue-id> または GitHub issue の URL", self.text)
+
 
 if __name__ == "__main__":
     unittest.main()
