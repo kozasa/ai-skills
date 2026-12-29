@@ -161,15 +161,22 @@ class ConvergencePolicyTests(unittest.TestCase):
         gates = self.text.split("### 5. 検証と正常終了判定", 1)[1].split("### 6.", 1)[0]
         self.assertIn("修復で変えたファイル（と安全性の確認に要る変更済みファイル）も次のラウンドの対象パスとして", gates)
 
-    def test_follow_ups_without_beads_use_github_issue_or_block_merge(self):
-        """Beads が使えなければ GitHub issue で追跡し、追跡先が無いものが残ればマージ非推奨にする。"""
+    def test_follow_ups_without_beads_use_caller_tracker_or_block_merge(self):
+        """Beads が使えなければ呼び出し元の指示で確保した追跡先だけを使い、無ければマージ非推奨にする。"""
         gates = self.text.split("### 5. 検証と正常終了判定", 1)[1].split("### 6.", 1)[0]
-        self.assertIn("既存の GitHub issue を探し", gates)
-        self.assertIn("`gh issue create`", gates)
-        self.assertIn("その URL を追跡先", gates)
+        self.assertIn("呼び出し元の指示で別の追跡先を確保できたもの", gates)
+        self.assertIn("その ID か URL をログと終了時レポートに書く", gates)
+        self.assertIn("それ以外は「追跡先なし」として終了時レポートの人間の最終確認へ書く", gates)
         verdict = self.text.split("1. **マージ非推奨**", 1)[1].split("2. **条件付きマージ**", 1)[0]
-        self.assertIn("追跡先の無いフォローアップ", verdict)
-        self.assertIn("Beads <issue-id> または GitHub issue の URL", self.text)
+        self.assertIn("追跡先の無いフォローアップが 1 件でも残る", verdict)
+        self.assertIn("追跡先を確保できないときは「追跡先の無いフォローアップ」と書く", self.text)
+        self.assertIn("Beads <issue-id> または呼び出し元の指示で確保した追跡先の ID か URL（無ければ「追跡先なし」", self.text)
+
+    def test_review_loop_has_no_github_issue_procedure(self):
+        """review-loop 自身は GitHub issue を検索も作成もしない（書く相手を取り違える手順を持たない）。"""
+        self.assertIn("課題をほかの場所（GitHub issue など）で探しも作りもしない", self.text)
+        self.assertNotIn("gh issue", self.text)
+        self.assertNotIn("git remote get-url", self.text)
 
 
 if __name__ == "__main__":
