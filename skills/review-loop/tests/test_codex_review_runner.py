@@ -1107,6 +1107,174 @@ output.write_text(json.dumps({'blockers': [], 'follow_ups': [], 'suggestions': [
         self.assertIn("exited with status 2", result.stderr)
         self.assertNotIn("codex --version", result.stderr)
 
+    def test_upgrade_hint_uses_real_codex_error_line(self):
+        """codex-cli 0.177.3 で採取した非対応のエラー行でも、CLI を上げる案内を出す。"""
+        fake = self._fake_codex_behavior(
+            "fake-codex-real-unsupported",
+            "print(\"ERROR: The 'gpt-0-none' model is not supported when using Codex \"\n"
+            "      \"with a ChatGPT account.\", file=sys.stderr)\n"
+            "sys.exit(1)\n")
+
+        result = self._run_runner(self._capture_dir("capture-real-unsupported"), fake)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("codex --version", result.stderr)
+
+    def test_upgrade_hint_only_for_codex_error_lines(self):
+        """案内は、行頭が ERROR: / Error: で非対応を示す行があるときだけ出す。"""
+        module = self._load_module()
+        cases = (
+            ("Error: model is not supported\n", True),
+            ("diff\nERROR: The 'x' model is not supported when using Codex\n", True),
+            ("ERROR: this model requires a newer version of Codex\n", True),
+            # 束 (差分) やレビュアーの出力に文字列があるだけ
+            ("+Error: model is not supported\nERROR: network down\n", False),
+            ("The model is not supported by this client.\nERROR: network down\n", False),
+            ('{"message": "Error: model is not supported"}\n', False),
+            ("ERROR: network down\nmodel is not supported\n", False),
+            # モデル・CLI の非対応ではないエラー
+            ("ERROR: sandbox is not supported on this platform\n", False),
+        )
+        for trace, expected in cases:
+            with self.subTest(trace=trace):
+                message = module.codex_failure_message(1, trace)
+                self.assertEqual("codex --version" in message, expected)
+
+    def test_not_supported_in_packet_or_review_has_no_upgrade_hint(self):
+        """束とレビュアーの出力に not supported があるだけの失敗では、案内を出さない。"""
+        (self.repo / "sample.txt").write_text("Error: model is not supported\n")
+        fake = self.root / "fake-codex-echo"
+        fake.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "print(sys.stdin.read())\n"
+            "print('codex: this option is not supported by the new API')\n"
+            "print('ERROR: network down', file=sys.stderr)\n"
+            "sys.exit(1)\n")
+        fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+
+        result = self._run_runner(self._capture_dir("capture-echo"), fake)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("exited with status 1", result.stderr)
+        self.assertNotIn("codex --version", result.stderr)
+
+    def test_success_ignores_undecodable_trace(self):
+        """成功時はトレースを読まないので、不正なバイトがあっても 0 で終わる。"""
+        fake = self._fake_codex_behavior(
+            "fake-codex-bad-trace-ok",
+            "sys.stdout.buffer.write(b'\\xff\\xfe trace\\n')\n"
+            "output = Path(args[args.index('-o') + 1])\n"
+            "output.write_text(json.dumps("
+            "{'blockers': [], 'follow_ups': [], 'suggestions': []}))\n")
+
+        result = self._run_runner(self._capture_dir("capture-bad-trace-ok"), fake)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_failure_with_huge_undecodable_trace_keeps_upgrade_hint(self):
+        """失敗時に巨大で不正なバイトを含むトレースでも、末尾のエラー行から案内つきで 1 を返す。"""
+        fake = self._fake_codex_behavior(
+            "fake-codex-huge-trace",
+            "sys.stdout.buffer.write(b'\\xff\\xfe junk\\n' * 500_000)\n"
+            "sys.stdout.buffer.flush()\n"
+            "print('ERROR: The model is not supported', file=sys.stderr)\n"
+            "sys.exit(1)\n")
+
+        result = self._run_runner(self._capture_dir("capture-huge-trace"), fake)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("exited with status 1", result.stderr)
+        self.assertIn("codex --version", result.stderr)
+
+    def test_trace_tail_is_bounded_and_drops_partial_line(self):
+        """トレースは末尾 64 KiB だけを読み、途中で切れた先頭の行は捨てる。"""
+        module = self._load_module()
+        with tempfile.TemporaryFile() as trace:
+            trace.write(b"short\xff\n")
+            self.assertEqual(module.read_trace_tail(trace), "short\ufffd\n")
+            trace.seek(0)
+            trace.truncate()
+            last = b"ERROR: last\n"
+            # 上限の切れ目がちょうど行の途中の "Error: model is not supported" に当たる形
+            middle = b"Error: model is not supported\n"
+            filler = b"x" * (module.TRACE_TAIL_BYTES - len(middle) - len(last) - 1) + b"\n"
+            trace.write(b"y" * 1000 + middle + filler + last)
+            tail = module.read_trace_tail(trace)
+        self.assertEqual(tail, (filler + last).decode())
+
+    # --- 未追跡ファイルの文字コードの判定と focus の絞り ---
+
+    def _untracked_packet(self, name, data):
+        """未追跡ファイルを 1 つ置いて束を作り、束の文字列を返す。"""
+        (self.repo / name).write_bytes(data)
+        result, text = self._write_packet_with(f"packet-{name}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return text
+
+    def test_untracked_text_split_at_probe_boundary_is_included(self):
+        """先頭 8,192 バイトの切れ目が文字の途中でも、正しい UTF-8 は本文を束に入れる。"""
+        for lead in (8190, 8191):
+            with self.subTest(lead=lead):
+                name = f"boundary-{lead}.txt"
+                text = self._untracked_packet(name, b"a" * lead + "あ終わり\n".encode())
+                self.assertIn("aあ終わり", text)
+                self.assertNotIn("<binary file:", text)
+
+    def test_untracked_truncated_utf8_is_binary(self):
+        """ファイルがそこで終わっているのに文字が途中なら binary のまま (ちょうど 8,192 バイトも)。"""
+        module = self._load_module()
+        for lead in (10, 8190):
+            with self.subTest(lead=lead):
+                path = self.root / f"truncated-{lead}.txt"
+                path.write_bytes(b"a" * lead + "あ".encode()[:2])
+                self.assertTrue(module.is_binary_file(path))
+
+    def test_untracked_invalid_byte_after_probe_becomes_binary_metadata(self):
+        """判定範囲より後ろに不正なバイトがあっても止まらず、大きさだけを束に入れる。"""
+        data = b"a" * 9000 + b"\xff" + b"b" * 10
+
+        text = self._untracked_packet("late-invalid.txt", data)
+
+        self.assertIn(f"<binary file: {len(data)} bytes>", text)
+        self.assertNotIn("a" * 100, text)
+
+    def test_focus_path_limits_status_and_untracked_listing(self):
+        """focus 付きでは、関係ない変更も未追跡のパスも束の status に出ない。"""
+        (self.repo / "focused-new.txt").write_text("focused body\n")
+        (self.repo / "unrelated-new.txt").write_text("unrelated body\n")
+        packet = self.root / "focused-packet.txt"
+
+        result = self._runner_cli(
+            "--repo", str(self.repo), "--base", "main", "--round", "2",
+            "--write-packet", str(packet), "--focus-path", "focused-new.txt")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = packet.read_text()
+        self.assertIn("?? focused-new.txt", text)
+        self.assertIn("focused body", text)
+        self.assertNotIn("unrelated-new.txt", text)
+        self.assertNotIn("sample.txt", text)
+
+    def test_focus_pathspec_is_passed_to_status_and_ls_files(self):
+        """git status と git ls-files には、集める時点で focus の pathspec を渡す。"""
+        module = self._load_module()
+        calls = []
+        original = module.run_git
+
+        def spy(repo, *args, **kwargs):
+            calls.append(args)
+            return original(repo, *args, **kwargs)
+
+        with mock.patch.object(module, "run_git", side_effect=spy):
+            module.changed_paths(self.repo, "main", ("sample.txt",))
+            module.build_packet(self.repo, "main", 2, focus_paths=("sample.txt",))
+
+        listed = [args for args in calls if args[0] in ("status", "ls-files")]
+        self.assertEqual([args[0] for args in listed], ["ls-files", "status", "ls-files"])
+        for args in listed:
+            self.assertEqual(args[-2:], ("--", ":(literal)sample.txt"))
+
     # --- レビューの決まり (基準の版の REVIEW.md と --rules-file) ---
 
     def _commit_on_base(self, files):
